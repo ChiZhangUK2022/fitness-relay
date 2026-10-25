@@ -4,7 +4,7 @@ on:
   repository_dispatch:
     types: [garmin-refresh]   # fired by the Worker /kick on watch events (swim done / wake)
   schedule:
-    - cron: "*/20 5-9 * * *"     # every 20 min, 6-10am London (BST = UTC+1)
+    - cron: "*/20 6-10 * * *"    # every 20 min, 6-10am London (GMT = UTC; shift back to 5-9 when BST returns, 28 Mar 2027)
     - cron: "7 * * * *"          # hourly the rest of the day
   workflow_dispatch: {}        # manual "Run workflow" button
 
