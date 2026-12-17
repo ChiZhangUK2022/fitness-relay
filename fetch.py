@@ -68,11 +68,35 @@ def login():
 
 def local_offset_hours(g):
     # GitHub runs in UTC, but Garmin files your data under your watch's local
-    # date. Read the watch's current UTC offset from your most recent sleep or
-    # activity (both carry local + UTC timestamps), so travel is handled
-    # automatically. Falls back to 0 (UTC).
-    best_ms, best_off = None, 0.0
+    # date, so work out the watch's current UTC offset. Best source first:
+    #   1. what the watch itself last reported to the Worker (instant on landing)
+    #   2. Garmin's daily summary (tagged with the zone as soon as the watch syncs)
+    #   3. your most recent sleep or activity
+    # Falls back to 0 (UTC).
+    try:
+        r = requests.get(f"{WORKER}/tz", params={"key": PUSH_KEY}, timeout=15)
+        tz = r.json().get("tz") if r.ok else None
+        if isinstance(tz, int):
+            print("offset source: watch")
+            return tz / 3600.0
+    except Exception as e:
+        print("watch tz read failed:", e)
+
     utc_today = datetime.now(timezone.utc).date()
+    for d in (utc_today + timedelta(days=1), utc_today, utc_today - timedelta(days=1)):
+        try:
+            s = g.get_user_summary(d.isoformat()) or {}
+            gmt, loc = s.get("wellnessStartTimeGmt"), s.get("wellnessStartTimeLocal")
+            if gmt and loc:  # days that haven't started yet come back empty
+                fmt = "%Y-%m-%dT%H:%M:%S.%f"
+                delta = datetime.strptime(loc, fmt) - datetime.strptime(gmt, fmt)
+                print("offset source: Garmin daily summary", d)
+                return delta.total_seconds() / 3600.0
+        except Exception:
+            pass
+
+    print("offset source: latest sleep/activity")
+    best_ms, best_off = None, 0.0
     for d in (utc_today + timedelta(days=1), utc_today, utc_today - timedelta(days=1)):
         try:
             dto = (g.get_sleep_data(d.isoformat()) or {}).get("dailySleepDTO") or {}

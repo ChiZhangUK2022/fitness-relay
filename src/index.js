@@ -14,8 +14,46 @@
 //                                    triggers the GitHub bot to fetch fresh data now
 //                                    (needs GH_TOKEN + GH_REPO env). Debounced 60s.
 
+//   GET  /tz?key=PUSH_KEY         -> the watch's last-reported UTC offset, for the bot
+//
+// The watch adds &tz=<UTC offset in seconds> to every /data and /kick call. When
+// that offset changes (you've landed somewhere new), we fire the bot straight
+// away so it re-reads Garmin under the new local date.
+
+// Trigger the GitHub bot. Debounced 60s so a chatty event can't hammer it.
+async function kickBot(env, why) {
+  const now = Date.now();
+  const last = parseInt((await env.TOKENS.get("lastKick")) || "0", 10);
+  if (now - last < 60000) return { ok: true, skipped: "debounced" };
+  await env.TOKENS.put("lastKick", String(now));
+  if (!env.GH_TOKEN || !env.GH_REPO) {
+    return { ok: false, error: "GH_TOKEN/GH_REPO not configured" };
+  }
+  const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/dispatches`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${env.GH_TOKEN}`,
+      accept: "application/vnd.github+json",
+      "user-agent": "fitness-relay-worker",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ event_type: "garmin-refresh", client_payload: { why } }),
+  });
+  return { ok: r.ok, status: r.status };
+}
+
+// Remember the watch's UTC offset; returns true if it just changed.
+async function noteWatchTz(env, tzParam) {
+  if (tzParam === null || !/^-?\d+$/.test(tzParam)) return false;
+  const tz = parseInt(tzParam, 10);
+  const prev = JSON.parse((await env.TOKENS.get("watchTz")) || "null");
+  if (prev && prev.tz === tz) return false;
+  await env.TOKENS.put("watchTz", JSON.stringify({ tz, at: Date.now() }));
+  return prev !== null; // first report ever isn't a "change"
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
@@ -23,6 +61,9 @@ export default {
     try {
       if (path === "/data" && method === "GET") {
         if (key !== env.WATCH_KEY) return json({ error: "unauthorized" }, 401);
+        if (await noteWatchTz(env, url.searchParams.get("tz"))) {
+          ctx.waitUntil(kickBot(env, "tz-change")); // don't slow the watch's reply
+        }
         const m = await env.TOKENS.get("metrics");
         return new Response(m || "{}", {
           headers: { "content-type": "application/json" },
@@ -31,29 +72,16 @@ export default {
 
       if (path === "/kick" && method === "GET") {
         if (key !== env.WATCH_KEY) return json({ error: "unauthorized" }, 401);
-        // Debounce: ignore repeat kicks within 60s so a chatty event can't
-        // hammer the GitHub bot.
-        const now = Date.now();
-        const last = parseInt((await env.TOKENS.get("lastKick")) || "0", 10);
-        if (now - last < 60000) return json({ ok: true, skipped: "debounced" });
-        await env.TOKENS.put("lastKick", String(now));
-        if (!env.GH_TOKEN || !env.GH_REPO) {
-          return json({ error: "GH_TOKEN/GH_REPO not configured" }, 500);
-        }
-        const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/dispatches`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${env.GH_TOKEN}`,
-            accept: "application/vnd.github+json",
-            "user-agent": "fitness-relay-worker",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            event_type: "garmin-refresh",
-            client_payload: { why: url.searchParams.get("why") || "event" },
-          }),
+        await noteWatchTz(env, url.searchParams.get("tz"));
+        const res = await kickBot(env, url.searchParams.get("why") || "event");
+        return json(res, res.error ? 500 : 200);
+      }
+
+      if (path === "/tz" && method === "GET") {
+        if (key !== env.PUSH_KEY) return json({ error: "unauthorized" }, 401);
+        return new Response((await env.TOKENS.get("watchTz")) || "{}", {
+          headers: { "content-type": "application/json" },
         });
-        return json({ ok: r.ok, status: r.status });
       }
 
       if (path === "/session") {
