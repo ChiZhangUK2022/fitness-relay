@@ -9,7 +9,7 @@ bot-protection dislikes). Needs these env vars (set as GitHub secrets):
 import json
 import os
 import time
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 
 import requests
 from garminconnect import Garmin
@@ -66,6 +66,36 @@ def login():
     return g
 
 
+def local_offset_hours(g):
+    # GitHub runs in UTC, but Garmin files your data under your watch's local
+    # date. Read the watch's current UTC offset from your most recent sleep or
+    # activity (both carry local + UTC timestamps), so travel is handled
+    # automatically. Falls back to 0 (UTC).
+    best_ms, best_off = None, 0.0
+    utc_today = datetime.now(timezone.utc).date()
+    for d in (utc_today + timedelta(days=1), utc_today, utc_today - timedelta(days=1)):
+        try:
+            dto = (g.get_sleep_data(d.isoformat()) or {}).get("dailySleepDTO") or {}
+            gmt, loc = dto.get("sleepEndTimestampGMT"), dto.get("sleepEndTimestampLocal")
+            if gmt and loc and (best_ms is None or gmt > best_ms):
+                best_ms, best_off = gmt, (loc - gmt) / 3600000.0
+        except Exception:
+            pass
+    try:
+        acts = g.get_activities(0, 1) or []
+        a = acts[0] if acts else {}
+        if a.get("startTimeGMT") and a.get("startTimeLocal"):
+            fmt = "%Y-%m-%d %H:%M:%S"
+            gmt = datetime.strptime(a["startTimeGMT"], fmt).replace(tzinfo=timezone.utc)
+            loc = datetime.strptime(a["startTimeLocal"], fmt).replace(tzinfo=timezone.utc)
+            ms = gmt.timestamp() * 1000
+            if best_ms is None or ms > best_ms:
+                best_ms, best_off = ms, (loc - gmt).total_seconds() / 3600.0
+    except Exception:
+        pass
+    return best_off
+
+
 def main():
     # When triggered right after an activity/wake event, give Garmin's cloud a
     # moment to sync + process before we read (set by the workflow for dispatch).
@@ -81,8 +111,10 @@ def main():
     except Exception as e:
         print("dump session failed:", e)
 
-    today = date.today()
+    offset = local_offset_hours(g)
+    today = (datetime.now(timezone.utc) + timedelta(hours=offset)).date()
     iso = today.isoformat()
+    print(f"watch is on UTC{offset:+g}h -> local date {iso}")
     out = {"ts": iso}
 
     # Sleep score (today's record = last night)
